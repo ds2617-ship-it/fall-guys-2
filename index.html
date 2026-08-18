@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <title>3D 입자 운동 확산 레이스 - 확장판</title>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: 'Malgun Gothic', sans-serif; background: #050505; }
+        #ui { position: absolute; top: 15px; left: 50%; transform: translateX(-50%); text-align: center; color: white; text-shadow: 2px 2px 8px #000; pointer-events: none; width: 80%; }
+        #temp-card { display: inline-block; background: rgba(0,0,0,0.75); padding: 12px 30px; border-radius: 30px; border: 3px solid #fff; box-shadow: 0 0 20px rgba(255,255,255,0.3); }
+        #temp-display { font-size: 32px; font-weight: bold; margin-bottom: 4px; }
+        #activity-display { font-size: 18px; font-weight: bold; color: #ffeaa7; }
+        #controls-info { position: absolute; bottom: 15px; left: 15px; color: white; background: rgba(0,0,0,0.8); padding: 12px 18px; border-radius: 10px; font-size: 14px; border: 1px solid #555; }
+        #respawn-alert { display: none; position: absolute; top: 35%; left: 50%; transform: translate(-50%, -50%); color: #ff7675; font-size: 36px; font-weight: bold; text-shadow: 0 0 15px #d63031; background: rgba(0,0,0,0.8); padding: 15px 30px; border-radius: 15px; border: 2px solid #ff7675; }
+        #win-screen { display: none; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: rgba(0,0,0,0.95); color: #fff; padding: 40px; border-radius: 20px; text-align: center; border: 4px solid #f1c40f; box-shadow: 0 0 40px #f1c40f; }
+        #win-screen button { padding: 12px 28px; font-size: 18px; font-weight: bold; background: #f1c40f; border: none; border-radius: 8px; cursor: pointer; margin-top: 15px; }
+    </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+</head>
+<body>
+    <div id="ui">
+        <div id="temp-card">
+            <div id="temp-display">🌡️ 현재 온도: 20℃</div>
+            <div id="activity-display">⚛️ 입자 운동: 보통 (적당한 움직임)</div>
+        </div>
+    </div>
+    
+    <div id="controls-info">
+        🎮 <b>조작법:</b> [WASD] / [방향키] 이동 | [Space] 점프<br>
+        ⚠️ <b>주의:</b> 장애물에 부딪히거나 떨어진 경우 <b>[출발점]</b>으로 되돌아갑니다!
+    </div>
+
+    <div id="respawn-alert">💥 장애물 충돌! 출발점으로 리셋!</div>
+
+    <div id="win-screen">
+        <h1>🎉 축하합니다! 레이스 완주! 🎉</h1>
+        <p>온도에 따른 입자의 운동 변화를 완벽하게 체험하고 확산에 성공했습니다!</p>
+        <button onclick="location.reload()">다시 도전하기</button>
+    </div>
+
+    <script>
+        // 1. Scene & Engine Setup
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x0a0a14);
+        scene.fog = new THREE.FogExp2(0x0a0a14, 0.008);
+
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        document.body.appendChild(renderer.domElement);
+
+        // Lights
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+        scene.add(ambientLight);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+        dirLight.position.set(30, 60, 20);
+        scene.add(dirLight);
+
+        // 2. Player (Particle Avatar) & Particle Motion Visual Indicators
+        const playerGroup = new THREE.Group();
+        scene.add(playerGroup);
+
+        const playerGeo = new THREE.SphereGeometry(0.8, 32, 32);
+        const playerMat = new THREE.MeshPhongMaterial({ color: 0x00f0ff, shininess: 100 });
+        const player = new THREE.Mesh(playerGeo, playerMat);
+        player.position.set(0, 0, 0);
+        playerGroup.add(player);
+
+        // Orbiting Sub-particles (입자 운동 활성화 표시용 링/위성 입자들)
+        const subParticles = [];
+        const subParticleGroup = new THREE.Group();
+        playerGroup.add(subParticleGroup);
+
+        for (let i = 0; i < 6; i++) {
+            const subGeo = new THREE.SphereGeometry(0.2, 16, 16);
+            const subMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+            const subMesh = new THREE.Mesh(subGeo, subMat);
+            subParticleGroup.add(subMesh);
+            subParticles.push(subMesh);
+        }
+
+        playerGroup.position.set(0, 2, 10); // Start position
+
+        let velocityY = 0;
+        let isGrounded = false;
+        let currentSpeed = 0.2;
+        let particleVibrationSpeed = 0.03; // 입자 떨림/회전 속도
+        let isWon = false;
+
+        // 3. Track Construction (Complex Layout with Slopes & Gaps)
+        const trackSegments = [];
+        const obstacles = [];
+        const cannons = [];
+
+        function createTrackSegment(x, zStart, zEnd, yStart, yEnd, width, color, type) {
+            const length = Math.abs(zEnd - zStart);
+            const heightDiff = yEnd - yStart;
+            const midZ = (zStart + zEnd) / 2;
+            const midY = (yStart + yEnd) / 2;
+
+            const geo = new THREE.BoxGeometry(width, 1, length);
+            let mat;
+
+            if (type === 'cold') {
+                mat = new THREE.MeshPhongMaterial({ color: color, shininess: 90, transparent: true, opacity: 0.85 });
+            } else if (type === 'hot') {
+                mat = new THREE.MeshPhongMaterial({ color: color, emissive: 0x550000 });
+            } else {
+                mat = new THREE.MeshPhongMaterial({ color: color });
+            }
+
+            const mesh = new THREE.Mesh(geo, mat);
+            mesh.position.set(x, midY - 0.5, midZ);
+            
+            // Slope Rotation
+            const angle = Math.atan2(heightDiff, length);
+            mesh.rotation.x = zStart > zEnd ? angle : -angle;
+
+            scene.add(mesh);
+
+            trackSegments.push({
+                xMin: x - width / 2, xMax: x + width / 2,
+                zStart: zStart, zEnd: zEnd,
+                yStart: yStart, yEnd: yEnd,
+                width: width, type: type
+            });
+
+            return mesh;
+        }
+
+        // --- TRACK LAYOUT ---
+        // 1) Start Zone (Room Temp 20℃)
+        createTrackSegment(0, 15, -10, 1, 1, 12, 0x7f8c8d, 'normal');
+
+        // 2) Cold Zone (5℃) - Ice, Frost, Ice Spikes Decor (Uphill & Downhill)
+        createTrackSegment(0, -10, -50, 1, 8, 10, 0x74b9ff, 'cold');   // 오르막길
+        createTrackSegment(0, -50, -90, 8, 1, 10, 0x0984e3, 'cold');   // 내리막길
+
+        // 얼음 가시 장식 (Visual Decor)
+        for(let z = -15; z > -85; z -= 10) {
+            const iceSpike = new THREE.Mesh(
+                new THREE.ConeGeometry(0.8, 3, 4),
+                new THREE.MeshPhongMaterial({ color: 0xdff9fb, transparent: true, opacity: 0.8 })
+            );
+            iceSpike.position.set((Math.random() > 0.5 ? 4.5 : -4.5), 1 + (z < -50 ? (8 - ((-50-z)/40)*7) : (1 + ((-10-z)/40)*7)), z);
+            scene.add(iceSpike);
+        }
+
+        // 3) Lukewarm Zone (25℃) - Slanted + JUMP GAP PIT
+        createTrackSegment(0, -90, -120, 1, 1, 10, 0x2ecc71, 'normal');
+        // --- GAP PIT at Z: -120 ~ -135 (Jump Required!) ---
+        createTrackSegment(0, -135, -160, 1, 1, 10, 0x27ae60, 'normal');
+
+        // 4) Hot Zone (90℃) - Fire Underneath, Lava Decor, Steep Slope
+        createTrackSegment(0, -160, -210, 1, 12, 10, 0xd63031, 'hot');  // 가파른 오르막길
+        createTrackSegment(0, -210, -260, 12, 2, 10, 0xe17055, 'hot');  // 내리막길
+
+        // 용암 바닥 (Underneath Fire/Lava)
+        const lavaFloor = new THREE.Mesh(
+            new THREE.PlaneGeometry(60, 120),
+            new THREE.MeshBasicMaterial({ color: 0xff3300, side: THREE.DoubleSide })
+        );
+        lavaFloor.rotation.x = Math.PI / 2;
+        lavaFloor.position.set(0, -3, -210);
+        scene.add(lavaFloor);
+
+        // 5) Finish Line Platform (Gold)
+        createTrackSegment(0, -260, -280, 2, 2, 14, 0xf1c40f, 'normal');
+
+
+        // --- 4. VARIED OBSTACLES (가시, 대포, 회전 망치, 회전 날개) ---
+        
+        // A) Spikes Trap (가시 장애물)
+        function createSpikeTrap(x, y, z) {
+            const group = new THREE.Group();
+            for(let i = -3; i <= 3; i += 1.5) {
+                const spike = new THREE.Mesh(
+                    new THREE.ConeGeometry(0.5, 1.8, 8),
+                    new THREE.MeshPhongMaterial({ color: 0xe74c3c, shininess: 100 })
+                );
+                spike.position.set(i, 0.9, 0);
+                group.add(spike);
+            }
+            group.position.set(x, y, z);
+            scene.add(group);
+            obstacles.push({ mesh: group, type: 'spike', radius: 1.2 });
+        }
+
+        // B) Rotating Hammer (회전 망치)
+        function createHammerTrap(x, y, z) {
+            const group = new THREE.Group();
+            const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 5), new THREE.MeshPhongMaterial({ color: 0x7f8c8d }));
+            pole.position.y = 2.5;
+            group.add(pole);
+
+            const arm = new THREE.Mesh(new THREE.BoxGeometry(7, 0.5, 0.8), new THREE.MeshPhongMaterial({ color: 0xe67e22 }));
+            arm.position.y = 2.0;
+            group.add(arm);
+
+            group.position.set(x, y, z);
+            scene.add(group);
+            obstacles.push({ mesh: group, type: 'hammer', radius: 3.2 });
+        }
+
+        // C) Cannon & Cannonballs (대포 및 포탄)
+        function createCannon(x, y, z, fireDir) {
+            const cannonBody = new THREE.Mesh(
+                new THREE.CylinderGeometry(0.8, 1.0, 2.5),
+                new THREE.MeshPhongMaterial({ color: 0x2c3e50 })
+            );
+            cannonBody.rotation.z = Math.PI / 2;
+            cannonBody.position.set(x, y + 1, z);
+            scene.add(cannonBody);
+
+            const ball = new THREE.Mesh(
+                new THREE.SphereGeometry(0.9, 16, 16),
+                new THREE.MeshPhongMaterial({ color: 0x111111, emissive: 0xff2200 })
+            );
+            ball.position.set(x, y + 1, z);
+            scene.add(ball);
+
+            cannons.push({ mesh: ball, startX: x, startY: y + 1, startZ: z, dir: fireDir, speed: 0.35 });
+            obstacles.push({ mesh: ball, type: 'cannonball', radius: 1.1 });
+        }
+
+        // Place Obstacles along the Long Track
+        createSpikeTrap(0, 4.5, -30);           // Cold Zone Spike
+        createHammerTrap(0, 6, -65);            // Cold Zone Hammer
+        createHammerTrap(0, 1, -105);           // Lukewarm Zone Hammer
+        createCannon(-5, 1, -145, 1);           // Lukewarm Cannon (fires horizontally)
+        createSpikeTrap(0, 5, -180);            // Hot Zone Spike
+        createCannon(5, 9, -200, -1);           // Hot Zone Cannon
+        createHammerTrap(0, 7, -230);           // Hot Zone Hammer
+
+
+        // 5. Floor Height & Track Physics Logic
+        function getFloorHeight(x, z) {
+            for (let seg of trackSegments) {
+                if (z <= seg.zStart && z >= seg.zEnd && x >= seg.xMin && x <= seg.xMax) {
+                    const progress = (seg.zStart - z) / (seg.zStart - seg.zEnd);
+                    return seg.yStart + progress * (seg.yEnd - seg.yStart);
+                }
+            }
+            return -999; // Pit / Gap
+        }
+
+        function respawnToStart() {
+            document.getElementById('respawn-alert').style.display = 'block';
+            playerGroup.position.set(0, 3, 10);
+            velocityY = 0;
+            setTimeout(() => {
+                document.getElementById('respawn-alert').style.display = 'none';
+            }, 1200);
+        }
+
+        // 6. Input Control
+        const keys = { w: false, a: false, s: false, d: false, space: false };
+        window.addEventListener('keydown', (e) => {
+            if(e.code === 'KeyW' || e.code === 'ArrowUp') keys.w = true;
+            if(e.code === 'KeyA' || e.code === 'ArrowLeft') keys.a = true;
+            if(e.code === 'KeyS' || e.code === 'ArrowDown') keys.s = true;
+            if(e.code === 'KeyD' || e.code === 'ArrowRight') keys.d = true;
+            if(e.code === 'Space') keys.space = true;
+        });
+        window.addEventListener('keyup', (e) => {
+            if(e.code === 'KeyW' || e.code === 'ArrowUp') keys.w = false;
+            if(e.code === 'KeyA' || e.code === 'ArrowLeft') keys.a = false;
+            if(e.code === 'KeyS' || e.code === 'ArrowDown') keys.s = false;
+            if(e.code === 'KeyD' || e.code === 'ArrowRight') keys.d = false;
+            if(e.code === 'Space') keys.space = false;
+        });
+
+        // 7. Main Game Loop
+        let time = 0;
+        function animate() {
+            requestAnimationFrame(animate);
+            if(isWon) return;
+
+            time += 0.05;
+            const px = playerGroup.position.x;
+            const pz = playerGroup.position.z;
+            const py = playerGroup.position.y;
+
+            const tempDisp = document.getElementById('temp-display');
+            const actDisp = document.getElementById('activity-display');
+
+            // --- Zone States & Science Concepts ---
+            if (pz > -10) {
+                // Start
+                currentSpeed = 0.22;
+                particleVibrationSpeed = 0.05;
+                tempDisp.innerText = "🌡️ 현재 온도: 20℃ (상온)";
+                tempDisp.style.color = "#ffffff";
+                actDisp.innerText = "⚛️ 입자 운동: 보통 (적당한 움직임)";
+                playerMat.color.setHex(0x00f0ff);
+            } else if (pz <= -10 && pz > -90) {
+                // Cold Zone
+                currentSpeed = 0.10; // Slow movement
+                particleVibrationSpeed = 0.015; // Slow vibration
+                tempDisp.innerText = "🧊 현재 온도: 5℃ (차가운 구역)";
+                tempDisp.style.color = "#74b9ff";
+                actDisp.innerText = "⚛️ 입자 운동: 매우 둔함 ❄️ (천천히 떨림)";
+                playerMat.color.setHex(0x74b9ff);
+            } else if (pz <= -90 && pz > -160) {
+                // Lukewarm Zone
+                currentSpeed = 0.22;
+                particleVibrationSpeed = 0.06;
+                tempDisp.innerText = "💧 현재 온도: 25℃ (미지근한 구역)";
+                tempDisp.style.color = "#2ecc71";
+                actDisp.innerText = "⚛️ 입자 운동: 활발함 (규칙적 움직임)";
+                playerMat.color.setHex(0x2ecc71);
+            } else if (pz <= -160 && pz > -260) {
+                // Hot Zone
+                currentSpeed = 0.42; // Fast movement!
+                particleVibrationSpeed = 0.25; // Wild frantic vibration
+                tempDisp.innerText = "🔥 현재 온도: 90℃ (뜨거운 구역)";
+                tempDisp.style.color = "#ff7675";
+                actDisp.innerText = "⚛️ 입자 운동: 극도로 활발! 🔥 (미친듯이 진동/격돌)";
+                playerMat.color.setHex(0xff3636);
+            }
+
+            // --- Particle Motion Indicators Effect (입자 운동 활성화 표식 연출) ---
+            subParticleGroup.rotation.y += particleVibrationSpeed;
+            subParticleGroup.rotation.z += particleVibrationSpeed * 0.7;
+            
+            subParticles.forEach((sp, idx) => {
+                const radius = 1.4 + Math.sin(time * 5 + idx) * (particleVibrationSpeed * 1.5);
+                const angle = (idx / subParticles.length) * Math.PI * 2;
+                sp.position.set(Math.cos(angle) * radius, Math.sin(angle) * radius, Math.sin(time * 8) * 0.3);
+            });
+
+            // --- Player Movement & Gravity ---
+            if (keys.w) playerGroup.position.z -= currentSpeed;
+            if (keys.s) playerGroup.position.z += currentSpeed;
+            if (keys.a) playerGroup.position.x -= currentSpeed * 0.8;
+            if (keys.d) playerGroup.position.x += currentSpeed * 0.8;
+
+            const floorY = getFloorHeight(playerGroup.position.x, playerGroup.position.z);
+
+            if (keys.space && isGrounded) {
+                velocityY = 0.32;
+                isGrounded = false;
+            }
+
+            playerGroup.position.y += velocityY;
+            velocityY -= 0.016; // Gravity
+
+            if (playerGroup.position.y <= floorY + 0.8) {
+                playerGroup.position.y = floorY + 0.8;
+                velocityY = 0;
+                isGrounded = true;
+            }
+
+            // Fall into Pit / Gap Check -> Respawn to Start
+            if (playerGroup.position.y < -8) {
+                respawnToStart();
+            }
+
+            // --- Obstacle Animations & Collision Handling ---
+            
+            // Cannonballs firing
+            cannons.forEach(c => {
+                c.mesh.position.x += c.dir * c.speed;
+                if (Math.abs(c.mesh.position.x - c.startX) > 9) {
+                    c.mesh.position.x = c.startX; // Loop firing
+                }
+            });
+
+            // Hammer rotation
+            obstacles.forEach(obs => {
+                if (obs.type === 'hammer') {
+                    obs.mesh.rotation.y += 0.05;
+                }
+
+                // Distance Collision Check
+                const dist = playerGroup.position.distanceTo(obs.mesh.position);
+                if (dist < obs.radius) {
+                    respawnToStart(); // Hit obstacle -> Back to Start!
+                }
+            });
+
+            // --- Win Check ---
+            if (pz <= -265) {
+                isWon = true;
+                document.getElementById('win-screen').style.display = 'block';
+            }
+
+            // Camera Tracking
+            camera.position.x = playerGroup.position.x * 0.4;
+            camera.position.y = playerGroup.position.y + 6;
+            camera.position.z = playerGroup.position.z + 12;
+            camera.lookAt(playerGroup.position.x, playerGroup.position.y + 1, playerGroup.position.z - 3);
+
+            renderer.render(scene, camera);
+        }
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+    </script>
+</body>
+</html>
